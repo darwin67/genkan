@@ -228,8 +228,18 @@ it.
 Desktop presentation prefers a low-power Vulkan adapter, uploads each frame
 once for all outputs, and retains the CPU renderer when Vulkan is unavailable
 or fails. Resolution, nearest-neighbor cover sampling, colors, and playback
-rate are unchanged. Decoding still produces CPU RGBA frames; this is not a
-zero-copy decoder path, and it does not change login or lock rendering.
+rate are unchanged. Supported progressive P010 movies use GPU color conversion,
+with an exact comparison against CPU conversion before enabling the path.
+On AMD, VA decoding and Vulkan presentation on the same DRM render device can
+also keep decoded pixels on the GPU. This still uses GPU copies; it is not a
+copy-free scanout path. Other devices, layouts, and decoders retain ordinary
+uploads. Decoder preference, login rendering, and lock rendering are unchanged.
+
+`GENKAN_AMD_NATIVE=0` disables the native handoff. If native submission completion
+becomes uncertain, Genkan stops GPU presentation until restart and retains the
+affected resources rather than reusing potentially busy decoder memory. Fresh
+frames may recover through CPU presentation; rejected frames or crossfades can
+leave the last displayed frame on screen.
 
 For diagnostics, `GENKAN_WALLPAPER_RENDERER=cpu` selects the CPU renderer;
 `GENKAN_WALLPAPER_RENDERER=vulkan` also permits software Vulkan for testing.

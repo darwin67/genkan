@@ -1187,6 +1187,7 @@ dependencies = [
 name = "genkan"
 version = "0.2.0"
 dependencies = [
+ "ash",
  "base64 0.22.1",
  "bytes",
  "calloop 0.14.4",

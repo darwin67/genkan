@@ -59,21 +59,57 @@ pub(super) fn supports(info: &video::VideoInfo) -> bool {
         && info.chroma_site() == video::VideoChromaSite::MPEG2
 }
 
+#[cfg(feature = "amd-native")]
+fn buffer_is_interlaced(buffer: &gst::BufferRef) -> bool {
+    buffer
+        .video_flags()
+        .contains(video::VideoBufferFlags::INTERLACED)
+        || buffer.meta::<video::VideoMeta>().is_some_and(|meta| {
+            meta.video_frame_flags()
+                .contains(video::VideoFrameFlags::INTERLACED)
+        })
+}
+
 /// Native frame unmapping can wait on the driver. Retire at most one queued
 /// frame and one in-flight frame away from presentation; never grow a backlog.
 #[derive(Debug)]
+struct ReleasedFrame {
+    _frame: video::VideoFrame<video::video_frame::Readable>,
+    // Drop the mapping before releasing its shared VA ownership state.
+    #[cfg(feature = "amd-native")]
+    _native: Option<Arc<super::native::Frame>>,
+}
+
+#[cfg(all(test, feature = "amd-native"))]
+type ReleaseGate = (
+    std::sync::mpsc::SyncSender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+#[derive(Debug)]
 pub(crate) struct FrameReleaser {
-    sender: Option<std::sync::mpsc::SyncSender<video::VideoFrame<video::video_frame::Readable>>>,
+    sender: Option<std::sync::mpsc::SyncSender<ReleasedFrame>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(all(test, feature = "amd-native"))]
+    gate: Arc<std::sync::Mutex<Option<ReleaseGate>>>,
 }
 
 impl FrameReleaser {
     pub fn new() -> Option<Arc<Self>> {
         let (sender, frames) = std::sync::mpsc::sync_channel(1);
+        #[cfg(all(test, feature = "amd-native"))]
+        let gate = Arc::new(std::sync::Mutex::new(None::<ReleaseGate>));
+        #[cfg(all(test, feature = "amd-native"))]
+        let worker_gate = gate.clone();
         let worker = std::thread::Builder::new()
             .name("wallpaper-release".into())
             .spawn(move || {
                 for frame in frames {
+                    #[cfg(all(test, feature = "amd-native"))]
+                    if let Some((entered, resume)) = worker_gate.lock().unwrap().take() {
+                        let _ = entered.send(());
+                        let _ = resume.recv();
+                    }
                     drop(frame);
                 }
             })
@@ -81,7 +117,22 @@ impl FrameReleaser {
         Some(Arc::new(Self {
             sender: Some(sender),
             worker: Some(worker),
+            #[cfg(all(test, feature = "amd-native"))]
+            gate,
         }))
+    }
+
+    #[cfg(all(test, feature = "amd-native"))]
+    pub(super) fn hold_next_release(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered, waiting) = std::sync::mpsc::sync_channel(1);
+        let (resume, release) = std::sync::mpsc::sync_channel(1);
+        *self.gate.lock().unwrap() = Some((entered, release));
+        (waiting, resume)
     }
 }
 
@@ -102,6 +153,10 @@ impl Drop for FrameReleaser {
 pub(crate) struct P010Frame {
     pub info: video::VideoInfo,
     frame: Option<video::VideoFrame<video::video_frame::Readable>>,
+    #[cfg(feature = "amd-native")]
+    mapped: OnceLock<Result<video::VideoFrame<video::video_frame::Readable>, gst::FlowError>>,
+    #[cfg(feature = "amd-native")]
+    native: Option<Arc<super::native::Frame>>,
     rgba: OnceLock<Result<Bytes, gst::FlowError>>,
     releaser: Option<Arc<FrameReleaser>>,
 }
@@ -114,15 +169,103 @@ impl P010Frame {
         Self {
             info: frame.info().clone(),
             frame: Some(frame),
+            #[cfg(feature = "amd-native")]
+            native: None,
+            #[cfg(feature = "amd-native")]
+            mapped: OnceLock::new(),
             rgba: OnceLock::new(),
             releaser,
         }
     }
 
+    #[cfg(feature = "amd-native")]
+    pub fn native(
+        buffer: Arc<super::native::Frame>,
+        mut info: video::VideoInfo,
+        releaser: Option<Arc<FrameReleaser>>,
+    ) -> Result<Self, gst::FlowError> {
+        let mapped = OnceLock::new();
+        if !buffer.ready() || !supports(&info) || buffer_is_interlaced(&buffer.buffer) {
+            // Preserve source-side mapping and effective VideoMeta strides on
+            // the ordinary path, including startup before GPU initialization.
+            let _cpu = buffer.cpu();
+            buffer.map()?;
+            let frame = video::VideoFrame::from_buffer_readable(buffer.buffer.clone(), &info)
+                .map_err(|_| gst::FlowError::Error)?;
+            info = frame.info().clone();
+            let _ = mapped.set(Ok(frame));
+        }
+        Ok(Self {
+            info,
+            frame: None,
+            native: Some(buffer),
+            mapped,
+            rgba: OnceLock::new(),
+            releaser,
+        })
+    }
+
+    #[cfg(feature = "wallpaper-test")]
+    pub fn pts(&self) -> Option<u64> {
+        self.native
+            .as_deref()
+            .map(|frame| frame.buffer.as_ref())
+            .or_else(|| self.frame.as_ref().map(|frame| frame.buffer()))
+            .and_then(|buffer| buffer.pts())
+            .map(|pts| pts.nseconds())
+    }
+
+    fn mapped(&self) -> Result<&video::VideoFrame<video::video_frame::Readable>, gst::FlowError> {
+        #[cfg(feature = "amd-native")]
+        let _cpu = self.native.as_ref().map(|frame| frame.cpu());
+        self.mapped_inner()
+    }
+
+    fn mapped_inner(
+        &self,
+    ) -> Result<&video::VideoFrame<video::video_frame::Readable>, gst::FlowError> {
+        #[cfg(feature = "amd-native")]
+        if let Some(frame) = &self.native {
+            frame.map()?;
+            return self
+                .mapped
+                .get_or_init(|| {
+                    video::VideoFrame::from_buffer_readable(frame.buffer.clone(), &self.info)
+                        .map_err(|_| gst::FlowError::Error)
+                })
+                .as_ref()
+                .map_err(|error| *error);
+        }
+        Ok(self.frame.as_ref().unwrap())
+    }
+
     pub fn rgba(&self) -> Result<Bytes, gst::FlowError> {
+        #[cfg(feature = "amd-native")]
+        let _cpu = self.native.as_ref().map(|frame| frame.cpu());
+        self.rgba_inner()
+    }
+
+    pub fn try_rgba(&self) -> Result<Option<Bytes>, gst::FlowError> {
+        #[cfg(feature = "amd-native")]
+        let _cpu = if let Some(frame) = &self.native {
+            let Some(guard) = frame.try_cpu() else {
+                return Ok(None);
+            };
+            Some(guard)
+        } else {
+            None
+        };
+        self.rgba_inner().map(Some)
+    }
+
+    fn rgba_inner(&self) -> Result<Bytes, gst::FlowError> {
+        #[cfg(feature = "amd-native")]
+        if self.native.as_ref().is_some_and(|frame| !frame.valid()) {
+            return Err(gst::FlowError::Error);
+        }
         self.rgba
             .get_or_init(|| {
-                let frame = self.frame.as_ref().unwrap().as_video_frame_ref();
+                let frame = self.mapped_inner()?.as_video_frame_ref();
                 let info = frame.info();
                 let output = video::VideoInfo::builder(
                     video::VideoFormat::Rgba,
@@ -159,11 +302,16 @@ impl Drop for P010Frame {
             // before. Do not block on queue capacity or retain extra surfaces
             // when the driver cannot keep up. If worker creation failed, the
             // ordinary field destructor still releases the mapping inline.
-            let _ = releaser
-                .sender
-                .as_ref()
-                .unwrap()
-                .try_send(self.frame.take().unwrap());
+            let frame = self.frame.take();
+            #[cfg(feature = "amd-native")]
+            let frame = frame.or_else(|| self.mapped.take().and_then(Result::ok));
+            if let Some(frame) = frame {
+                let _ = releaser.sender.as_ref().unwrap().try_send(ReleasedFrame {
+                    _frame: frame,
+                    #[cfg(feature = "amd-native")]
+                    _native: self.native.take(),
+                });
+            }
         }
     }
 }
@@ -174,16 +322,32 @@ pub(crate) struct Converter {
     info: Option<video::VideoInfo>,
     disabled: bool,
     checked: bool,
+    #[cfg(feature = "amd-native")]
+    native_disabled: bool,
+    #[cfg(feature = "amd-native")]
+    native_checked: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Upload {
+    Converted,
+    Cpu,
+    #[cfg(feature = "amd-native")]
+    Pending,
 }
 
 impl Converter {
     /// CPU consumers keep conversion off the presentation thread. Crossfades
     /// retain their original CPU blend, so only those frames need GPU readback.
     pub fn rgba(&mut self, source: &P010Frame) -> Result<Bytes, gst::FlowError> {
+        #[cfg(feature = "amd-native")]
+        if super::native::device_failed() {
+            return source.rgba();
+        }
         if let Some(pixels) = source.rgba.get() {
             return pixels.clone();
         }
-        let frame = source.frame.as_ref().unwrap().as_video_frame_ref();
+        let frame = source.mapped()?.as_video_frame_ref();
         let info = frame.info();
         if self.info.as_ref() != Some(info) {
             self.info = Some(info.clone());
@@ -219,7 +383,7 @@ impl Converter {
         source.rgba()
     }
 
-    /// Returns false when the caller must upload CPU-reference RGBA instead.
+    /// A busy CPU map/crossfade defers presentation without waiting on it.
     pub fn upload(
         &mut self,
         source: &P010Frame,
@@ -227,9 +391,8 @@ impl Converter {
         queue: &wgpu::Queue,
         failed: &Arc<AtomicBool>,
         texture: &wgpu::Texture,
-    ) -> Result<bool, String> {
-        let frame = source.frame.as_ref().unwrap().as_video_frame_ref();
-        let info = frame.info();
+    ) -> Result<Upload, String> {
+        let info = &source.info;
         // An intervening RGBA frame can resize and replace the renderer's
         // texture even when the next P010 frame has the previous video layout.
         if self.info.as_ref() != Some(info)
@@ -239,9 +402,27 @@ impl Converter {
             let old = self.gpu.take();
             let _ = catch_unwind(AssertUnwindSafe(|| drop(old)));
             self.checked = false;
+            #[cfg(feature = "amd-native")]
+            {
+                self.native_checked = false;
+            }
         }
-        if !self.disabled && supports(info) && !frame.is_interlaced() {
-            let result: Result<(), String> = catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(feature = "amd-native")]
+        if source
+            .native
+            .as_ref()
+            .is_some_and(|frame| buffer_is_interlaced(&frame.buffer))
+        {
+            return Ok(Upload::Cpu);
+        }
+        if !self.disabled
+            && supports(info)
+            && !source
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.is_interlaced())
+        {
+            let result: Result<Upload, String> = catch_unwind(AssertUnwindSafe(|| {
                 if self.gpu.is_none() {
                     self.gpu = Some(Gpu::with_device(
                         info,
@@ -252,9 +433,97 @@ impl Converter {
                     )?);
                 }
                 let gpu = self.gpu.as_ref().unwrap();
+                #[cfg(feature = "amd-native")]
+                'native: {
+                    let Some(buffer) = source.native.as_ref().filter(|_| !self.native_disabled)
+                    else {
+                        break 'native;
+                    };
+                    let validate = !self.native_checked
+                        || super::native::diagnostic("GENKAN_NATIVE_CHECK_EVERY_FRAME");
+                    let submission = match gpu.upload_native(buffer, validate) {
+                        Ok(Some(submission)) => submission,
+                        Ok(None) => break 'native,
+                        Err(error) => {
+                            // Import support is narrower than ordinary GPU color
+                            // conversion. Keep that path on unsupported devices or
+                            // layouts, and stop retrying native import on resize.
+                            self.native_disabled = true;
+                            super::native::disable();
+                            eprintln!("genkan wallpaper: {error}; retaining ordinary GPU uploads");
+                            if failed.load(Ordering::Acquire) {
+                                // No map or submission may follow uncertainty on
+                                // this device. Fresh frames recover through SHM.
+                                return Err(error);
+                            }
+                            self.checked = false;
+                            break 'native;
+                        }
+                    };
+                    if validate {
+                        // The readback copy was part of the exact submission
+                        // already confirmed complete, not a second GPU job.
+                        let pixels = gpu.read_pixels(submission)?;
+                        #[cfg(feature = "wallpaper-test")]
+                        let pixels = {
+                            let mut pixels = pixels;
+                            if std::env::var_os("GENKAN_NATIVE_CORRUPT_CHECK").is_some() {
+                                // Negative control changes only validation readback,
+                                // never the texture presented to the user.
+                                let mut corrupted = pixels.to_vec();
+                                corrupted[0] ^= 1;
+                                pixels = Bytes::from(corrupted);
+                            }
+                            pixels
+                        };
+                        let Some(reference) =
+                            source.try_rgba().map_err(|error| error.to_string())?
+                        else {
+                            return Ok(Upload::Pending);
+                        };
+                        if pixels != reference {
+                            return Err("native import pixels differ from videoconvert".into());
+                        }
+                        if !self.native_checked {
+                            #[cfg(feature = "wallpaper-test")]
+                            if let Some(path) = std::env::var_os("GENKAN_NATIVE_CAPTURE") {
+                                ::image::save_buffer(
+                                    path,
+                                    &pixels,
+                                    info.width(),
+                                    info.height(),
+                                    ::image::ColorType::Rgba8,
+                                )
+                                .map_err(|error| error.to_string())?;
+                            }
+                            eprintln!("genkan wallpaper: exact AMD native handoff enabled");
+                        }
+                        self.native_checked = true;
+                        if super::native::diagnostic("GENKAN_NATIVE_CHECK_EVERY_FRAME") {
+                            eprintln!("genkan native pixel match pts={:?}", buffer.buffer.pts());
+                        }
+                    }
+                    return Ok(Upload::Converted);
+                }
+                #[cfg(feature = "amd-native")]
+                let _cpu = if let Some(frame) = &source.native {
+                    let Some(guard) = frame.try_cpu() else {
+                        return Ok(Upload::Pending);
+                    };
+                    Some(guard)
+                } else {
+                    None
+                };
+                let frame = source
+                    .mapped_inner()
+                    .map_err(|error| error.to_string())?
+                    .as_video_frame_ref();
+                if frame.is_interlaced() {
+                    return Ok(Upload::Cpu);
+                }
                 if !self.checked {
                     let pixels = gpu.convert(&frame)?;
-                    let reference = source.rgba().map_err(|error| error.to_string())?;
+                    let reference = source.rgba_inner().map_err(|error| error.to_string())?;
                     if pixels != reference {
                         return Err("GPU pixels differ from videoconvert".into());
                     }
@@ -263,18 +532,20 @@ impl Converter {
                 } else {
                     gpu.upload(&frame)?;
                 }
-                Ok(())
+                Ok(Upload::Converted)
             }))
             .unwrap_or_else(|_| Err("GPU conversion panicked".into()));
             match result {
-                Ok(()) => return Ok(true),
+                Ok(result) => return Ok(result),
                 Err(error) => self.disable(&error),
             }
         }
-        Ok(false)
+        Ok(Upload::Cpu)
     }
 
     fn disable(&mut self, reason: &str) {
+        #[cfg(feature = "amd-native")]
+        super::native::disable();
         self.disabled = true;
         let gpu = self.gpu.take();
         let _ = catch_unwind(AssertUnwindSafe(|| drop(gpu)));
@@ -289,8 +560,9 @@ impl Drop for Converter {
     }
 }
 
-struct Gpu {
-    device: wgpu::Device,
+#[derive(Clone)]
+pub(super) struct Gpu {
+    pub(super) device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
     bindings: wgpu::BindGroup,
@@ -302,7 +574,9 @@ struct Gpu {
     height: u32,
     strides: [usize; 2],
     output_stride: u32,
-    failed: Arc<AtomicBool>,
+    pub(super) failed: Arc<AtomicBool>,
+    #[cfg(feature = "amd-native")]
+    native_buffers: Option<[ash::vk::Buffer; 2]>,
 }
 
 impl Gpu {
@@ -397,6 +671,24 @@ impl Gpu {
             sizes[1],
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
+        #[cfg(feature = "amd-native")]
+        let (y, uv, native_buffers) = if super::native::supported(&device) {
+            let native = (|| {
+                let y = super::native::storage_buffer(&device, "native P010 luma", sizes[0])?;
+                let uv = super::native::storage_buffer(&device, "native P010 chroma", sizes[1])?;
+                Ok::<_, String>((y, uv))
+            })();
+            match native {
+                Ok(((y, y_raw), (uv, uv_raw))) => (y, uv, Some([y_raw, uv_raw])),
+                Err(error) => {
+                    super::native::disable();
+                    eprintln!("genkan wallpaper: {error}; retaining ordinary GPU buffers");
+                    (y, uv, None)
+                }
+            }
+        } else {
+            (y, uv, None)
+        };
         let output = output.unwrap_or_else(|| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("converted RGBA"),
@@ -467,6 +759,8 @@ impl Gpu {
             strides,
             output_stride,
             failed,
+            #[cfg(feature = "amd-native")]
+            native_buffers,
         })
     }
 
@@ -502,6 +796,61 @@ impl Gpu {
         self.encode(frame, &mut encoder)?;
         self.queue.submit([encoder.finish()]);
         Ok(())
+    }
+
+    #[cfg(feature = "amd-native")]
+    fn upload_native(
+        &self,
+        frame: &Arc<super::native::Frame>,
+        readback: bool,
+    ) -> Result<Option<wgpu::SubmissionIndex>, String> {
+        if self.failed.load(Ordering::Relaxed) {
+            return Err("GPU conversion device failed".into());
+        }
+        let buffers = self
+            .native_buffers
+            .ok_or("native Vulkan buffers unavailable")?;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let Some(mut import) = super::native::Import::record(
+            self,
+            &mut encoder,
+            frame,
+            (self.width, self.height),
+            buffers,
+            self.strides,
+        )?
+        else {
+            return Ok(None);
+        };
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bindings, &[]);
+            pass.dispatch_workgroups(self.width.div_ceil(16), self.height.div_ceil(16), 1);
+        }
+        if readback {
+            encoder.copy_texture_to_buffer(
+                self.output.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(self.output_stride),
+                        rows_per_image: Some(self.height),
+                    },
+                },
+                self.output.size(),
+            );
+        }
+        import.arm();
+        let submission = self.queue.submit([encoder.finish()]);
+        if super::native::diagnostic("GENKAN_NATIVE_SUBMIT_PANIC") {
+            panic!("injected panic after native submit, before recording its completion token");
+        }
+        // Includes optional validation readback. No separate unchecked job can
+        // remain pending while the caller falls back to ordinary GPU uploads.
+        import.finish(submission.clone())?;
+        Ok(Some(submission))
     }
 
     fn convert(&self, frame: &video::VideoFrameRef<&gst::BufferRef>) -> Result<Bytes, String> {
@@ -762,9 +1111,12 @@ mod tests {
                         // the destination without changing the P010 caps.
                         texture = new_texture();
                     }
-                    assert!(converter
-                        .upload(&source, &gpu.device, &gpu.queue, &gpu.failed, &texture)
-                        .unwrap());
+                    assert_eq!(
+                        converter
+                            .upload(&source, &gpu.device, &gpu.queue, &gpu.failed, &texture)
+                            .unwrap(),
+                        Upload::Converted
+                    );
                     assert_eq!(
                         read_texture(&gpu, &texture),
                         expected,
@@ -772,6 +1124,52 @@ mod tests {
                     );
                 }
             }
+        }
+        #[cfg(feature = "amd-native")]
+        for buffer_only in [false, true] {
+            // A VA wrapper has no `source.frame`; effective metadata must
+            // still exclude it from the ordinary progressive GPU shader.
+            let (mut native, info) =
+                super::super::native::tests::frame((0x500, u32::from(buffer_only)));
+            let gpu = Gpu::new(&info, true).unwrap();
+            let mut converter = Converter::default();
+            let progressive = P010Frame::new(
+                video::VideoFrame::from_buffer_readable(native.buffer.copy_deep().unwrap(), &info)
+                    .unwrap(),
+                None,
+            );
+            assert_eq!(
+                converter
+                    .upload(
+                        &progressive,
+                        &gpu.device,
+                        &gpu.queue,
+                        &gpu.failed,
+                        &gpu.output
+                    )
+                    .unwrap(),
+                Upload::Converted
+            );
+            let buffer = Arc::get_mut(&mut native).unwrap().buffer.get_mut().unwrap();
+            if buffer_only {
+                buffer.set_video_flags(video::VideoBufferFlags::INTERLACED);
+            } else {
+                video::VideoMeta::add(
+                    buffer,
+                    video::VideoFrameFlags::INTERLACED,
+                    info.format(),
+                    info.width(),
+                    info.height(),
+                )
+                .unwrap();
+            }
+            let source = P010Frame::native(native, info.clone(), None).unwrap();
+            assert_eq!(
+                converter
+                    .upload(&source, &gpu.device, &gpu.queue, &gpu.failed, &gpu.output)
+                    .unwrap(),
+                Upload::Cpu
+            );
         }
     }
 }

@@ -31,6 +31,8 @@ use tokio::sync::watch;
 use crate::stable_file::{open_regular, OpenError};
 
 pub(crate) mod gpu_conversion;
+#[cfg(feature = "amd-native")]
+pub(crate) mod native;
 mod temporal;
 
 const OUTPUT_FRAMES_PER_SECOND: i32 = 30;
@@ -630,7 +632,7 @@ impl State {
             return genkan_session_lock::RgbaFrame::new(
                 frame.info.width(),
                 frame.info.height(),
-                frame.rgba().ok()?,
+                frame.try_rgba().ok()??,
             );
         }
         let image::Handle::Rgba {
@@ -1676,7 +1678,7 @@ struct PlaybackPipeline {
     prepared: Option<PreparedFrame>,
 }
 
-type PreparedFrame = Arc<Mutex<Option<(gst::Buffer, Frame)>>>;
+type PreparedFrame = Arc<Mutex<Option<(gst::Buffer, Result<Frame, gst::FlowError>)>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaybackOutcome {
@@ -1979,11 +1981,12 @@ fn prepare_frames(
                         drop(previous);
                         if let Some(caps) = pad.current_caps() {
                             let sample = gst::Sample::builder().buffer(buffer).caps(&caps).build();
-                            if let Ok(frame) = decoded_frame(&sample, releaser.as_ref()) {
-                                let previous =
-                                    lock(&probe_prepared).replace((buffer.clone(), frame));
-                                drop(previous);
-                            }
+                            // Keep rejection through delivery as well. Native
+                            // availability can change before the sink callback;
+                            // retrying a timed-out surface must not start a map.
+                            let frame = decoded_frame(&sample, releaser.as_ref());
+                            let previous = lock(&probe_prepared).replace((buffer.clone(), frame));
+                            drop(previous);
                         }
                     }
                     Some(gst::PadProbeData::Event(event))
@@ -2020,7 +2023,7 @@ fn sample_frame(
                 .buffer()
                 .is_some_and(|sample_buffer| sample_buffer.as_ptr() == buffer.as_ptr())
             {
-                return Ok(frame);
+                return frame;
             }
         }
     }
@@ -2034,8 +2037,34 @@ fn decoded_frame(
     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
     let caps = sample.caps().ok_or(gst::FlowError::NotNegotiated)?;
     let info = gst_video::VideoInfo::from_caps(caps).map_err(|_| gst::FlowError::NotNegotiated)?;
+    #[cfg(feature = "amd-native")]
+    let native = native::prepare(buffer)?;
+    #[cfg(feature = "amd-native")]
+    let mut cpu_access = None;
+    #[cfg(feature = "amd-native")]
+    if let Some(native) = &native {
+        if info.format() == gst_video::VideoFormat::P01010le {
+            return Ok(Frame {
+                width: info.width(),
+                height: info.height(),
+                pixels: Bytes::new(),
+                p010: Some(Arc::new(gpu_conversion::P010Frame::native(
+                    native.clone(),
+                    info,
+                    releaser.cloned(),
+                )?)),
+                pts: buffer.pts().map(|pts| Duration::from_nanos(pts.nseconds())),
+            });
+        }
+        // Even an unsupported format can alias a retained VA surface. Keep
+        // its CPU access state alive until this local mapping is destroyed.
+        cpu_access = Some(native.cpu());
+        native.map()?;
+    }
     let mapped = gst_video::VideoFrame::from_buffer_readable(buffer.to_owned(), &info)
         .map_err(|_| gst::FlowError::Error)?;
+    #[cfg(feature = "amd-native")]
+    let _cpu_access = cpu_access;
     let info = mapped.info();
     let (width, height) = (info.width(), info.height());
     let (pixels, p010) = if info.format() == gst_video::VideoFormat::P01010le {
@@ -4472,6 +4501,18 @@ mod tests {
             sample_frame(&sample(1, 2, vec![], 47), Some(&prepared), None),
             Err(gst::FlowError::Error)
         ));
+        // Preparation can reject a buffer before delivery conditions change
+        // (including native readiness failure followed by native disable).
+        // A later valid interpretation of those same bytes must not retry it.
+        let incompatible = sample(32, 32, vec![], 47);
+        assert!(source.push_event(gst::event::Caps::new(&incompatible.caps_owned().unwrap())));
+        source.push(original.buffer_owned().unwrap()).unwrap();
+        assert!(matches!(
+            sample_frame(&original, Some(&prepared), None),
+            Err(gst::FlowError::Error)
+        ));
+        // The failure is attached to that delivered buffer, not future input.
+        assert!(sample_frame(&replacement, Some(&prepared), None).is_ok());
         source.set_active(false).unwrap();
         sink.set_state(gst::State::Null).unwrap();
     }
