@@ -724,6 +724,17 @@ struct Runtime {
     mapped: Option<(CivilDate, i32)>,
 }
 
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // Shutdown may occur before maintain observes native failure. Preserve
+        // the same target-before-renderer retirement rule on that path too.
+        for surface in &mut self.surfaces {
+            gpu::retire(surface.gpu.take());
+        }
+        gpu::retire(self.gpu.take());
+    }
+}
+
 pub fn run(config: Config) -> Result<(), Error> {
     let conn = Connection::connect_to_env().map_err(|error| Error::Connect(error.to_string()))?;
     let (globals, mut event_queue) =
@@ -834,6 +845,7 @@ pub fn run(config: Config) -> Result<(), Error> {
     }
     Err(runtime
         .failure
+        .take()
         .unwrap_or_else(|| Error::Runtime("desktop wallpaper stopped".into())))
 }
 
@@ -918,6 +930,7 @@ impl Runtime {
 
     fn maintain(&mut self, qh: &QueueHandle<Self>) -> Result<(), Error> {
         if self.gpu.as_ref().is_some_and(gpu::Renderer::failed) {
+            self.media.require_rgba();
             for surface in &mut self.surfaces {
                 if surface.gpu.is_some() {
                     surface.fallback_to_cpu("shared GPU device failed");
@@ -947,6 +960,10 @@ impl Runtime {
         if !self.media_started {
             self.media =
                 crate::wallpaper::State::start_desktop(&self.media_settings, &mut self.cached_heic);
+            #[cfg(feature = "amd-native")]
+            if crate::wallpaper::native::device_failed() {
+                self.media.require_rgba();
+            }
             self.decoder = self.file.clone().map(Decoder::spawn).transpose()?;
             self.media_started = true;
         }
@@ -1330,6 +1347,13 @@ impl Runtime {
     }
 
     fn redraw_all(&mut self) {
+        #[cfg(feature = "wallpaper-test")]
+        if std::env::var_os("GENKAN_HANDOFF_TRACE").is_some() {
+            eprintln!(
+                "genkan handoff adopted pts={:?}",
+                self.media.p010_frame().and_then(|frame| frame.pts())
+            );
+        }
         // Outputs receive callbacks independently. Retain the shared texture
         // across dispatches until the source frame changes, not just one pass.
         if let Some(renderer) = &mut self.gpu {
@@ -1347,17 +1371,14 @@ impl Runtime {
         {
             let surface = &self.surfaces[index];
             let target = if let Some(renderer) = &self.gpu {
-                renderer.target(&self.connection, surface.layer.wl_surface())
+                renderer.target(&self.connection, &surface.layer)
             } else {
-                gpu::Renderer::new(
-                    &self.connection,
-                    surface.layer.wl_surface(),
-                    self.gpu_wake.clone(),
+                gpu::Renderer::new(&self.connection, &surface.layer, self.gpu_wake.clone()).map(
+                    |(renderer, target)| {
+                        self.gpu = Some(renderer);
+                        target
+                    },
                 )
-                .map(|(renderer, target)| {
-                    self.gpu = Some(renderer);
-                    target
-                })
             };
             match target {
                 Ok(target) => self.surfaces[index].gpu = Some(target),
@@ -1407,13 +1428,15 @@ impl Runtime {
         let gpu_output = if let Some(target) = &mut surface.gpu {
             let renderer = self.gpu.as_mut().expect("GPU target requires renderer");
             match renderer.draw(target, size, frame, p010.as_deref()) {
-                Ok(output) => {
+                Ok(Some(output)) => {
                     if renderer.rgba_required {
                         self.media.require_rgba();
                     }
                     Some(output)
                 }
+                Ok(None) => return Ok(()),
                 Err(error) => {
+                    self.media.require_rgba();
                     surface.fallback_to_cpu(&error);
                     None
                 }
@@ -1429,6 +1452,12 @@ impl Runtime {
             } else {
                 None
             };
+            if p010.is_some() && cpu_frame.is_none() {
+                // A native frame with uncertain completion cannot be mapped.
+                // Leave the last committed surface intact until a fresh,
+                // source-converted frame can be presented through SHM.
+                return Ok(());
+            }
             let frame = cpu_frame
                 .as_ref()
                 .map(|frame| {
@@ -1527,6 +1556,14 @@ impl Runtime {
         }
         surface.presentation.rendered(request_next_frame);
         surface.presentations += 1;
+        #[cfg(feature = "wallpaper-test")]
+        if std::env::var_os("GENKAN_HANDOFF_TRACE").is_some() {
+            eprintln!(
+                "genkan handoff submitted output={} pts={:?}",
+                surface.output.id().protocol_id(),
+                p010.as_ref().and_then(|frame| frame.pts())
+            );
+        }
         surface.last_error = None;
         Ok(())
     }

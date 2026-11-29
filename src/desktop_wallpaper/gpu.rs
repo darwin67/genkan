@@ -13,24 +13,34 @@ use iced_runtime::window::raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
     RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle, WindowHandle,
 };
-use wayland_client::{protocol::wl_surface::WlSurface, Connection, Proxy};
+use smithay_client_toolkit::shell::{wlr_layer::LayerSurface, WaylandSurface};
+use wayland_client::{Connection, Proxy};
 
-use crate::wallpaper::gpu_conversion::{Converter, P010Frame};
+use crate::wallpaper::gpu_conversion::{Converter, P010Frame, Upload};
 
 /// wgpu 27 may also panic while retiring an acquired image after device loss.
 /// Take ownership before dropping so failed teardown cannot be retried, and
 /// retire targets before the device and the native Wayland surface.
 pub(super) fn retire<T>(resource: T) {
+    #[cfg(feature = "amd-native")]
+    if crate::wallpaper::native::device_failed() {
+        // Surface teardown calls vkDeviceWaitIdle without a timeout. Retain
+        // the existing targets, their LayerSurface/Connection owners and the
+        // renderer until process exit. Native failure permanently forbids a
+        // replacement GPU, so output recreation cannot grow this retained set.
+        std::mem::forget(resource);
+        return;
+    }
     if catch_unwind(AssertUnwindSafe(|| drop(resource))).is_err() {
         eprintln!("genkan wallpaper: GPU teardown failed; continuing with CPU presentation");
     }
 }
 
-// The connection is retained by wgpu. The owner drops Target before destroying
-// the layer's wl_surface (a cloned proxy alone does not keep that object alive).
+// wgpu owns the real layer lifetime as well as the connection: a cloned
+// WlSurface proxy alone would not keep its protocol object alive on quarantine.
 struct Window {
     connection: Connection,
-    surface: WlSurface,
+    surface: LayerSurface,
 }
 
 impl HasDisplayHandle for Window {
@@ -48,9 +58,9 @@ impl HasDisplayHandle for Window {
 
 impl HasWindowHandle for Window {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        let pointer =
-            NonNull::new(self.surface.id().as_ptr().cast()).ok_or(HandleError::Unavailable)?;
-        // SAFETY: Target is destroyed before the owning layer surface.
+        let pointer = NonNull::new(self.surface.wl_surface().id().as_ptr().cast())
+            .ok_or(HandleError::Unavailable)?;
+        // SAFETY: this owner keeps the actual layer and wl_surface alive.
         Ok(unsafe {
             WindowHandle::borrow_raw(RawWindowHandle::Wayland(WaylandWindowHandle::new(pointer)))
         })
@@ -71,6 +81,7 @@ pub(super) struct Renderer {
 }
 
 pub(super) struct Target {
+    acquired: Option<wgpu::SurfaceTexture>,
     surface: wgpu::Surface<'static>,
     config: Option<wgpu::SurfaceConfiguration>,
     pipeline: Option<wgpu::RenderPipeline>,
@@ -81,7 +92,7 @@ pub(super) struct Target {
 impl Renderer {
     pub fn new(
         connection: &Connection,
-        surface: &WlSurface,
+        surface: &LayerSurface,
         wake: Ping,
     ) -> Result<(Self, Target), String> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -101,12 +112,16 @@ impl Renderer {
         {
             return Err("software Vulkan adapter; retaining CPU presentation".into());
         }
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let descriptor = wgpu::DeviceDescriptor {
             label: Some("wallpaper"),
             required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
             ..Default::default()
-        }))
-        .map_err(|error| error.to_string())?;
+        };
+        #[cfg(feature = "amd-native")]
+        let (device, queue) = crate::wallpaper::native::device(&adapter, &descriptor)?;
+        #[cfg(not(feature = "amd-native"))]
+        let (device, queue) =
+            block_on(adapter.request_device(&descriptor)).map_err(|error| error.to_string())?;
         let failed = Arc::new(AtomicBool::new(false));
         let lost = failed.clone();
         let lost_wake = wake.clone();
@@ -145,7 +160,7 @@ impl Renderer {
     fn create_target(
         instance: &wgpu::Instance,
         connection: &Connection,
-        surface: &WlSurface,
+        surface: &LayerSurface,
     ) -> Result<Target, String> {
         let surface = instance
             .create_surface(Window {
@@ -154,6 +169,7 @@ impl Renderer {
             })
             .map_err(|error| error.to_string())?;
         Ok(Target {
+            acquired: None,
             surface,
             config: None,
             pipeline: None,
@@ -162,11 +178,19 @@ impl Renderer {
         })
     }
 
-    pub fn target(&self, connection: &Connection, surface: &WlSurface) -> Result<Target, String> {
+    pub fn target(
+        &self,
+        connection: &Connection,
+        surface: &LayerSurface,
+    ) -> Result<Target, String> {
         Self::create_target(&self.instance, connection, surface)
     }
 
     pub fn failed(&self) -> bool {
+        #[cfg(feature = "amd-native")]
+        if crate::wallpaper::native::device_failed() {
+            return true;
+        }
         // Native wgpu delivers loss callbacks only while polling/submitting.
         // The existing one-second resume timer also drives this when idle;
         // Poll never waits for GPU work or adds a new periodic wakeup.
@@ -178,12 +202,12 @@ impl Renderer {
         &mut self,
         frame: Option<(u32, u32, &[u8])>,
         p010: Option<&P010Frame>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if self.failed.load(Ordering::Relaxed) {
             return Err("GPU device failed".into());
         }
         if self.uploaded {
-            return Ok(());
+            return Ok(true);
         }
         let fallback = [
             super::FALLBACK_RGB[0],
@@ -225,21 +249,29 @@ impl Renderer {
         }
         let cpu_pixels;
         let pixels = if let Some(source) = p010 {
-            if self.conversion.upload(
+            match self.conversion.upload(
                 source,
                 &self.device,
                 &self.queue,
                 &self.failed,
                 self.texture.as_ref().unwrap(),
             )? {
-                self.uploaded = true;
-                return Ok(());
+                Upload::Converted => {
+                    self.uploaded = true;
+                    return Ok(true);
+                }
+                #[cfg(feature = "amd-native")]
+                Upload::Pending => return Ok(false),
+                Upload::Cpu => {}
             }
             if self.failed.load(Ordering::Relaxed) {
                 return Err("GPU device failed".into());
             }
             self.rgba_required = true;
-            cpu_pixels = source.rgba().map_err(|error| error.to_string())?;
+            let Some(pixels) = source.try_rgba().map_err(|error| error.to_string())? else {
+                return Ok(false);
+            };
+            cpu_pixels = pixels;
             cpu_pixels.as_ref()
         } else {
             pixels
@@ -255,7 +287,7 @@ impl Renderer {
             size,
         );
         self.uploaded = true;
-        Ok(())
+        Ok(true)
     }
 
     pub fn draw(
@@ -264,7 +296,7 @@ impl Renderer {
         size: (u32, u32),
         frame: Option<(u32, u32, &[u8])>,
         p010: Option<&P010Frame>,
-    ) -> Result<wgpu::SurfaceTexture, String> {
+    ) -> Result<Option<wgpu::SurfaceTexture>, String> {
         // wgpu reports some device-loss errors (including acquired-texture
         // discard) as panics rather than through on_uncaptured_error. Do not
         // reuse this device after unwinding; the desktop can keep using SHM.
@@ -295,7 +327,7 @@ impl Renderer {
         size: (u32, u32),
         frame: Option<(u32, u32, &[u8])>,
         p010: Option<&P010Frame>,
-    ) -> Result<wgpu::SurfaceTexture, String> {
+    ) -> Result<Option<wgpu::SurfaceTexture>, String> {
         if self.failed.load(Ordering::Relaxed) {
             return Err("GPU device failed".into());
         }
@@ -308,6 +340,7 @@ impl Renderer {
             .as_ref()
             .is_none_or(|config| (config.width, config.height) != size);
         if resize {
+            drop(target.acquired.take());
             let caps = target.surface.get_capabilities(&self.adapter);
             let format = [
                 wgpu::TextureFormat::Bgra8Unorm,
@@ -364,13 +397,22 @@ impl Renderer {
         // Acquisition can block for up to wgpu's timeout. Fall back on the
         // first failure instead of letting one output repeatedly stall all
         // others. Normal playback is gated by Wayland frame callbacks.
-        let output = target
-            .surface
-            .get_current_texture()
-            .map_err(|error| error.to_string())?;
+        if target.acquired.is_none() {
+            target.acquired = Some(
+                target
+                    .surface
+                    .get_current_texture()
+                    .map_err(|error| error.to_string())?,
+            );
+        }
         // Do not stage uploads until a swapchain image is available. Otherwise
         // hidden outputs can accumulate unsubmitted writes on every retry.
-        self.upload(frame, p010)?;
+        // Keep the acquired texture in Target across upload failure/unwinding;
+        // native uncertainty quarantines it without calling discard or Drop.
+        if !self.upload(frame, p010)? {
+            return Ok(None);
+        }
+        let output = target.acquired.take().unwrap();
         let texture = self.texture.as_ref().expect("upload precedes draw");
         let source_size = (texture.width(), texture.height());
         if resize || target.source_size != source_size {
@@ -425,7 +467,7 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([encoder.finish()]);
-        Ok(output)
+        Ok(Some(output))
     }
 }
 

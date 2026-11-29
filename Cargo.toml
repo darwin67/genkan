@@ -12,8 +12,12 @@ exclude = ["fuzz"]
 resolver = "2"
 
 [features]
-default = ["gui"]
+default = ["gui", "amd-native"]
 e2e = ["tokio/macros", "tokio/rt"]
+# Unsupported native imports retain the ordinary GPU upload path.
+amd-native = ["gui", "dep:ash"]
+# Native diagnostic/fault controls are excluded from the production package.
+wallpaper-test = ["amd-native"]
 # Enables the deterministic authorization source used by session-lock tests.
 # The production Nix package never enables this feature.
 lock-test = ["genkan-session-lock/lock-test"]
@@ -92,6 +96,7 @@ genkan-output-selection = { path = "crates/output-selection" }
 genkan-session-lock = { path = "crates/session-lock", optional = true }
 genkan-lock-auth = { path = "crates/lock-auth", optional = true }
 greetd_ipc = { version = "0.10.3", features = ["tokio-codec"] }
+ash = { version = "0.38", default-features = false, optional = true }
 gstreamer = { version = "0.24.2", features = ["v1_26"], optional = true }
 gstreamer-app = { version = "0.24.2", features = ["v1_26"], optional = true }
 gstreamer-video = { version = "0.24.2", features = ["v1_26"], optional = true }

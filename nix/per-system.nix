@@ -28,6 +28,12 @@ let
     gst-plugins-bad
     gst-libav
   ];
+  nativeVideoLibraries = with pkgs; [
+    libva
+    libdrm
+    vulkan-headers
+    vulkan-loader
+  ];
   runtimeLibraries =
     with pkgs;
     [
@@ -134,7 +140,7 @@ let
       pkgs.pkg-config
     ];
     nativeCheckInputs = [ pkgs.curl ];
-    buildInputs = gstreamerPackages ++ [
+    buildInputs = gstreamerPackages ++ nativeVideoLibraries ++ [
       pkgs.libheif
       pkgs.libxkbcommon
       pkgs.pam
@@ -190,7 +196,7 @@ let
       pkgs.makeWrapper
       pkgs.pkg-config
     ];
-    buildInputs = gstreamerPackages ++ [
+    buildInputs = gstreamerPackages ++ nativeVideoLibraries ++ [
       pkgs.libheif
       pkgs.libxkbcommon
       pkgs.pam
@@ -224,7 +230,8 @@ let
       pkgs.util-linux
       rustToolchain
     ]
-    ++ gstreamerPackages;
+    ++ gstreamerPackages
+    ++ nativeVideoLibraries;
     LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibraries;
     GST_PLUGIN_SYSTEM_PATH_1_0 = gstreamerPluginPath;
     GENKAN_AVATAR_DIR = avatarDirectory;
