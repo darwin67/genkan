@@ -1792,14 +1792,56 @@ fn build_pipeline(
         DecoderMode::SameDevice | DecoderMode::Automatic => "decodebin",
         DecoderMode::Software => "avdec_h265",
     })?;
+    let download = Arc::new(Mutex::new(None));
     if let Some(bin) = decoder.downcast_ref::<gst::Bin>() {
-        bin.connect_deep_element_added(|_, _, child| {
+        let default_caps = bin.property::<gst::Caps>("caps");
+        let cuda_available = gst::ElementFactory::find("cudadownload").is_some();
+        let cuda_caps = gst::Caps::builder_full()
+            .structure_with_features(
+                gst::Structure::new_empty("video/x-raw"),
+                gst::CapsFeatures::new(["memory:CUDAMemory"]),
+            )
+            .structure(gst::Structure::new_empty("video/x-raw"))
+            .build();
+        if cuda_available {
+            // Registry lookup does not load nvcodec. Preserve the terminal
+            // caps boundary for every decoder, including non-CUDA decoders.
+            bin.set_property("caps", &cuda_caps);
+        }
+        let download = Arc::clone(&download);
+        bin.connect_deep_element_added(move |bin, _, child| {
             let Some(factory) = child
                 .factory()
                 .filter(|factory| factory.has_type(gst::ElementFactoryType::DECODER))
             else {
                 return;
             };
+            if cuda_available
+                && factory.static_pad_templates().iter().any(|template| {
+                    template.direction() == gst::PadDirection::Src
+                        && template.caps().iter_with_features().any(|(_, features)| {
+                            !features.is_any() && features.contains("memory:CUDAMemory")
+                        })
+                })
+            {
+                // Construction loads nvcodec and initializes CUDA even in NULL.
+                // Wait until decodebin actually adds a CUDA-capable decoder,
+                // before it starts that decoder or negotiates its output.
+                let mut download = lock(&download);
+                if download.is_none() {
+                    *download = gst::ElementFactory::make("cudadownload").build().ok();
+                }
+                // Cached metadata does not guarantee construction succeeds.
+                // On failure, retain the original downstream-negotiated path.
+                bin.set_property(
+                    "caps",
+                    if download.is_some() {
+                        &cuda_caps
+                    } else {
+                        &default_caps
+                    },
+                );
+            }
             let Some(pad) = child.static_pad("src") else {
                 return;
             };
@@ -1919,21 +1961,6 @@ fn build_pipeline(
         .static_pad("sink")
         .ok_or_else(|| pipeline_error("the frame-rate converter has no input"))?;
     if mode != DecoderMode::Software {
-        let download = gst::ElementFactory::make("cudadownload").build().ok();
-        if download.is_some() {
-            // Keep NVDEC frames on the GPU until videorate has selected the
-            // frames we display. Other decoders still use system memory.
-            decoder.set_property(
-                "caps",
-                gst::Caps::builder_full()
-                    .structure_with_features(
-                        gst::Structure::new_empty("video/x-raw"),
-                        gst::CapsFeatures::new(["memory:CUDAMemory"]),
-                    )
-                    .structure(gst::Structure::new_empty("video/x-raw"))
-                    .build(),
-            );
-        }
         let weak_pipeline = pipeline.downgrade();
         let decode_faulted = Arc::clone(&faulted);
         let conversion_sink = appsink.clone();
@@ -1954,13 +1981,14 @@ fn build_pipeline(
             if gpu_conversion {
                 gpu_conversion::configure(source_pad, &conversion_sink, output_rate);
             }
-            let cuda_download = download.as_ref().filter(|_| {
-                caps.features(0)
-                    .is_some_and(|features| features.contains("memory:CUDAMemory"))
-            });
-            if let Some(download) = cuda_download {
-                // Add the downloader only for CUDA output: a system-memory
-                // decoder must not start an otherwise unused NVIDIA context.
+            let cuda_download = caps
+                .features(0)
+                .is_some_and(|features| features.contains("memory:CUDAMemory"))
+                .then(|| lock(&download).clone())
+                .flatten();
+            if let Some(download) = &cuda_download {
+                // Keep NVDEC frames on the GPU until videorate has selected
+                // the frames we display; never start it for system memory.
                 let Some(pipeline) = weak_pipeline.upgrade() else {
                     decode_faulted.store(true, Ordering::Release);
                     return;
@@ -4991,6 +5019,91 @@ mod tests {
         assert!(!should_retry_with_software(DecoderMode::SameDevice, true));
         assert!(!should_retry_with_software(DecoderMode::Software, false));
         assert!(!should_retry_with_software(DecoderMode::Software, true));
+    }
+
+    #[test]
+    fn decoder_memory_caps_preserve_download_fallback() {
+        // Registry mutations stay in a fresh process, independent of installed
+        // GPU plugins and other tests. The placeholder is never started.
+        if std::env::var_os("GENKAN_TEST_DECODER_MEMORY_CAPS").is_none() {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "wallpaper::tests::decoder_memory_caps_preserve_download_fallback",
+                    "--nocapture",
+                ])
+                .env("GENKAN_TEST_DECODER_MEMORY_CAPS", "1")
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("decoder memory caps check timed out");
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(child.wait().unwrap().success());
+            return;
+        }
+
+        gst::init().unwrap();
+        if let Some(factory) = gst::ElementFactory::find("cudadownload") {
+            gst::Registry::get().remove_feature(&factory);
+        }
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/asset-preflight/hevc.mov");
+        let file = File::open(path).unwrap();
+        let (signal, _) = watch::channel(0);
+        for available in [false, true] {
+            if available {
+                gst::Element::register(
+                    None,
+                    "cudadownload",
+                    gst::Rank::NONE,
+                    gst::Bin::static_type(),
+                )
+                .unwrap();
+            }
+            let playback = build_pipeline(
+                &file,
+                Duration::from_secs(2),
+                DecoderMode::Automatic,
+                None,
+                &Arc::new(Shared::default()),
+                &signal,
+            )
+            .unwrap();
+            let decoder = playback
+                .pipeline
+                .iterate_elements()
+                .into_iter()
+                .map(Result::unwrap)
+                .find(|element| {
+                    element
+                        .factory()
+                        .is_some_and(|factory| factory.name() == "decodebin")
+                })
+                .unwrap();
+            let caps = decoder.property::<gst::Caps>("caps");
+            for memory in [
+                "SystemMemory",
+                "CUDAMemory",
+                "VAMemory",
+                "DMABuf",
+                "VulkanImage",
+            ] {
+                let raw = format!("video/x-raw(memory:{memory}),format=P010_10LE")
+                    .parse::<gst::Caps>()
+                    .unwrap();
+                assert_eq!(
+                    raw.is_subset(&caps),
+                    !available || matches!(memory, "SystemMemory" | "CUDAMemory"),
+                    "downloader available={available}, memory={memory}, caps={caps}"
+                );
+            }
+        }
     }
 
     #[test]
