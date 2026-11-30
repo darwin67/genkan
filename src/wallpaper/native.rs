@@ -322,6 +322,25 @@ pub fn supported(device: &wgpu::Device) -> bool {
     }
 }
 
+/// The decoder preference must name the importer's exact DRM render device,
+/// not just a vendor (there may be several AMD GPUs).
+pub fn decode_device(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Option<u64> {
+    if adapter.get_info().vendor != 0x1002 || !supported(device) || device_failed() {
+        return None;
+    }
+    // SAFETY: read-only properties of the physical device owned by this HAL.
+    unsafe {
+        let hal = device.as_hal::<Vulkan>()?;
+        let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
+        hal.shared_instance()
+            .raw_instance()
+            .get_physical_device_properties2(hal.raw_physical_device(), &mut properties);
+        (drm.has_render != 0)
+            .then(|| rustix::fs::makedev(drm.render_major as u32, drm.render_minor as u32))
+    }
+}
+
 pub fn storage_buffer(
     device: &wgpu::Device,
     label: &'static str,

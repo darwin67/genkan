@@ -233,9 +233,14 @@ with an exact comparison against CPU conversion before enabling the path.
 On AMD, VA decoding and Vulkan presentation on the same DRM render device can
 also keep decoded pixels on the GPU. This still uses GPU copies; it is not a
 copy-free scanout path. Other devices, layouts, and decoders retain ordinary
-uploads. Decoder preference, login rendering, and lock rendering are unchanged.
+uploads. When AMD-native presentation is available, desktop movies prefer a
+compatible VA decoder on that exact device. This changes only Genkan's local
+decoder ordering, not system-wide plugin ranks, and retains other decoders as
+fallbacks. A failed preferred attempt restarts with ordinary automatic selection.
+Login and lock decoding and rendering are unchanged.
 
-`GENKAN_AMD_NATIVE=0` disables the native handoff. If native submission completion
+`GENKAN_AMD_NATIVE=0` disables the native handoff and same-device preference.
+If native submission completion
 becomes uncertain, Genkan stops GPU presentation until restart and retains the
 affected resources rather than reusing potentially busy decoder memory. Fresh
 frames may recover through CPU presentation; rejected frames or crossfades can

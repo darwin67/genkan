@@ -958,8 +958,21 @@ impl Runtime {
             return Ok(());
         }
         if !self.media_started {
-            self.media =
-                crate::wallpaper::State::start_desktop(&self.media_settings, &mut self.cached_heic);
+            // Choose the actual presentation device before starting the movie
+            // worker. No decoder is needed until an output can be rendered.
+            let Some(index) = self
+                .surfaces
+                .iter()
+                .position(|surface| surface.size.is_some())
+            else {
+                return Ok(());
+            };
+            self.prepare_gpu(index);
+            self.media = crate::wallpaper::State::start_desktop(
+                &self.media_settings,
+                &mut self.cached_heic,
+                self.gpu.as_ref().and_then(gpu::Renderer::decode_device),
+            );
             #[cfg(feature = "amd-native")]
             if crate::wallpaper::native::device_failed() {
                 self.media.require_rgba();
@@ -1364,7 +1377,7 @@ impl Runtime {
         }
     }
 
-    fn render(&mut self, index: usize, qh: &QueueHandle<Self>) -> Result<(), String> {
+    fn prepare_gpu(&mut self, index: usize) {
         if !self.gpu_disabled
             && !self.surfaces[index].gpu_failed
             && self.surfaces[index].gpu.is_none()
@@ -1391,6 +1404,10 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    fn render(&mut self, index: usize, qh: &QueueHandle<Self>) -> Result<(), String> {
+        self.prepare_gpu(index);
         let p010 = if self.frame_available() {
             None
         } else {
