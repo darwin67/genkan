@@ -326,9 +326,10 @@ impl State {
     pub(crate) fn start_desktop(
         settings: &Settings,
         cached_heic: &mut Option<Result<PathBuf, String>>,
+        preferred_device: Option<u64>,
     ) -> Self {
         let Some(HeicSource::Cached(id)) = settings.heic_source() else {
-            return Self::start_movie(settings.clone(), true);
+            return Self::start_movie(settings.clone(), true, preferred_device);
         };
         // An explicit desktop HEIC uses a separate decoder. Its catalog ID
         // must not cause a cache lookup or an unrelated missing-download warning.
@@ -345,10 +346,14 @@ impl State {
     }
 
     pub(crate) fn start(settings: Settings) -> Self {
-        Self::start_movie(settings, false)
+        Self::start_movie(settings, false, None)
     }
 
-    fn start_movie(mut settings: Settings, gpu_conversion: bool) -> Self {
+    fn start_movie(
+        mut settings: Settings,
+        gpu_conversion: bool,
+        preferred_device: Option<u64>,
+    ) -> Self {
         // Downloads do not generate HEIC posters. Resolve the receipt in the
         // worker, not here: a slow cache must not delay lock acquisition.
         if let Some(source @ HeicSource::Cached(_)) = settings.heic_source() {
@@ -380,8 +385,9 @@ impl State {
             .map_or((Duration::MAX, Duration::from_secs(2)), |spec| {
                 (spec.duration, spec.crossfade)
             });
-        let result =
-            path.and_then(|path| Player::start(&path, duration, crossfade, gpu_conversion));
+        let result = path.and_then(|path| {
+            Player::start(&path, duration, crossfade, gpu_conversion, preferred_device)
+        });
         match result {
             Ok(player) => Self {
                 player: Some(player),
@@ -685,6 +691,7 @@ impl Player {
         duration: Duration,
         crossfade: Duration,
         gpu_conversion: bool,
+        preferred_device: Option<u64>,
     ) -> Result<Self, String> {
         let file = open_wallpaper(path)?;
 
@@ -693,6 +700,7 @@ impl Player {
         let (signal_sender, signal) = watch::channel(0);
         let shared = Arc::new(Shared {
             gpu_conversion,
+            preferred_device,
             ..Shared::default()
         });
         let stopping = Arc::new(AtomicBool::new(false));
@@ -1608,6 +1616,7 @@ pub(crate) fn current_clock() -> Option<ClockSnapshot> {
 #[derive(Default)]
 struct Shared {
     gpu_conversion: bool,
+    preferred_device: Option<u64>,
     rgba_required: AtomicBool,
     state: Mutex<SharedState>,
     sequence: AtomicU64,
@@ -1658,6 +1667,7 @@ impl Frame {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecoderMode {
+    SameDevice,
     Automatic,
     Software,
 }
@@ -1665,7 +1675,7 @@ enum DecoderMode {
 impl DecoderMode {
     fn startup_timeout(self) -> Duration {
         match self {
-            Self::Automatic => AUTOMATIC_STARTUP_TIMEOUT,
+            Self::SameDevice | Self::Automatic => AUTOMATIC_STARTUP_TIMEOUT,
             Self::Software => SOFTWARE_STARTUP_TIMEOUT,
         }
     }
@@ -1712,6 +1722,59 @@ pub(crate) fn open_wallpaper(path: &Path) -> Result<File, String> {
     })
 }
 
+fn prefer_same_device_decoder(decoder: &gst::Element, device: u64) {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    // Sort only this decodebin's compatible candidates. Never change registry
+    // ranks, re-enable rank-zero plugins, remove fallbacks, or outrank parsers.
+    decoder.connect("autoplug-sort", false, move |values| {
+        let mut factories = values[3].get::<gst::glib::ValueArray>().unwrap();
+        let first_decoder = factories.iter().position(|value| {
+            value
+                .get::<gst::ElementFactory>()
+                .unwrap()
+                .has_type(gst::ElementFactoryType::DECODER)
+        });
+        let preferred = factories.iter().position(|value| {
+            let factory = value.get::<gst::ElementFactory>().unwrap();
+            if factory.plugin_name().as_deref() != Some("va")
+                || !factory.has_type(gst::ElementFactoryType::DECODER)
+            {
+                return false;
+            }
+            let Ok(candidate) = factory.create().build() else {
+                return false;
+            };
+            let path = candidate
+                .property_value("device-path")
+                .get::<Option<String>>()
+                .ok()
+                .flatten();
+            let matches = path.as_ref().is_some_and(|path| {
+                std::fs::metadata(path).is_ok_and(|metadata| {
+                    metadata.file_type().is_char_device() && metadata.rdev() == device
+                })
+            });
+            if matches {
+                eprintln!(
+                    "genkan wallpaper: preferring same-device decoder {} on {}",
+                    factory.name(),
+                    path.as_deref().unwrap()
+                );
+            }
+            matches
+        });
+        if let (Some(first), Some(preferred)) = (first_decoder, preferred) {
+            let factory = factories[preferred].clone();
+            factories.remove(preferred);
+            factories.insert(first, factory);
+            Some(factories.to_value())
+        } else {
+            Some(Option::<gst::glib::ValueArray>::None.to_value())
+        }
+    });
+}
+
 fn build_pipeline(
     file: &File,
     duration: Duration,
@@ -1726,9 +1789,44 @@ fn build_pipeline(
     let demux = element("qtdemux")?;
     let parser = element("h265parse")?;
     let decoder = element(match mode {
-        DecoderMode::Automatic => "decodebin",
+        DecoderMode::SameDevice | DecoderMode::Automatic => "decodebin",
         DecoderMode::Software => "avdec_h265",
     })?;
+    if let Some(bin) = decoder.downcast_ref::<gst::Bin>() {
+        bin.connect_deep_element_added(|_, _, child| {
+            let Some(factory) = child
+                .factory()
+                .filter(|factory| factory.has_type(gst::ElementFactoryType::DECODER))
+            else {
+                return;
+            };
+            let Some(pad) = child.static_pad("src") else {
+                return;
+            };
+            let device = if child.find_property("device-path").is_some() {
+                child.property::<Option<String>>("device-path")
+            } else if child.find_property("cuda-device-id").is_some() {
+                Some(format!("CUDA {}", child.property::<u32>("cuda-device-id")))
+            } else {
+                None
+            };
+            // Log a decoder that actually produces a frame, not a factory
+            // merely considered by autoplugging. Remove the probe immediately.
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                eprintln!(
+                    "genkan wallpaper: decoder output {} on {}",
+                    factory.name(),
+                    device.as_deref().unwrap_or("system memory")
+                );
+                gst::PadProbeReturn::Remove
+            });
+        });
+    }
+    if mode == DecoderMode::SameDevice {
+        if let Some(device) = shared.preferred_device {
+            prefer_same_device_decoder(&decoder, device);
+        }
+    }
     let convert = element("videoconvert")?;
     let rate = element("videorate")?;
     let buffered = temporal.is_some();
@@ -1820,7 +1918,7 @@ fn build_pipeline(
     let rate_sink = rate
         .static_pad("sink")
         .ok_or_else(|| pipeline_error("the frame-rate converter has no input"))?;
-    if mode == DecoderMode::Automatic {
+    if mode != DecoderMode::Software {
         let download = gst::ElementFactory::make("cudadownload").build().ok();
         if download.is_some() {
             // Keep NVDEC frames on the GPU until videorate has selected the
@@ -2260,7 +2358,11 @@ fn run_playback(
     signal: &watch::Sender<u64>,
     stopping: &AtomicBool,
 ) {
-    let mut mode = DecoderMode::Automatic;
+    let mut mode = if shared.preferred_device.is_some() {
+        DecoderMode::SameDevice
+    } else {
+        DecoderMode::Automatic
+    };
     // Login/lock retain their existing startup and 30-fps behavior. The desktop
     // worker validates the complete movie before any compressed frame is lost.
     let mut temporal = shared
@@ -2284,11 +2386,22 @@ fn run_playback(
         if outcome == PlaybackOutcome::Stopped || stopping.load(Ordering::Acquire) {
             return;
         }
-        if temporal.take().is_some() {
+        let retry_automatic = mode == DecoderMode::SameDevice;
+        if retry_automatic {
+            // Do not let a preferred decoder's startup/stream failure prevent
+            // another hardware decoder from working. Only this attempt had a
+            // local preference; the next uses GStreamer's original ordering.
+            diagnostic("same-device decoding stopped; retrying automatic decoder selection");
+            mode = DecoderMode::Automatic;
+        }
+        let had_temporal = temporal.take().is_some();
+        if had_temporal || retry_automatic {
             // A source mismatch or decoder failure must never up-switch the
             // depleted decoder. run_attempt has already stopped it. Retain the
             // displayed image and make one clean, ordinary 30-fps restart at 0.
-            diagnostic("wallpaper temporal extraction stopped; restarting full decoding");
+            if had_temporal {
+                diagnostic("wallpaper temporal extraction stopped; restarting full decoding");
+            }
             let mut state = lock(&shared.state);
             state.pending = None;
             state.transition = None;
@@ -4874,8 +4987,40 @@ mod tests {
     fn software_retry_only_precedes_the_first_frame() {
         assert!(should_retry_with_software(DecoderMode::Automatic, false));
         assert!(!should_retry_with_software(DecoderMode::Automatic, true));
+        assert!(!should_retry_with_software(DecoderMode::SameDevice, false));
+        assert!(!should_retry_with_software(DecoderMode::SameDevice, true));
         assert!(!should_retry_with_software(DecoderMode::Software, false));
         assert!(!should_retry_with_software(DecoderMode::Software, true));
+    }
+
+    #[test]
+    fn unavailable_preferred_device_preserves_movie_pixels() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/asset-preflight/hevc.mov");
+        let first_frame = |preferred_device| {
+            let player = Player::start(
+                &path,
+                Duration::from_secs(2),
+                Duration::ZERO,
+                false,
+                preferred_device,
+            )
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(!player.has_failed(), "movie decoding failed");
+                if let Some(Update::Frame(frame)) = player.take_latest() {
+                    break frame;
+                }
+                assert!(Instant::now() < deadline, "movie decoding timed out");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let automatic = first_frame(None);
+        let unavailable = first_frame(Some(u64::MAX));
+        assert_eq!((unavailable.width, unavailable.height), (96, 64));
+        assert_eq!(unavailable.pixels.len(), 96 * 64 * 4);
+        assert_eq!(unavailable.pixels, automatic.pixels);
     }
 
     #[test]

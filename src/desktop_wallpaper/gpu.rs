@@ -1,4 +1,4 @@
-//! Desktop-only GPU presentation. Decoding and the lock renderer are unchanged.
+//! Desktop-only GPU presentation and its compatible decoder device.
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::NonNull;
 use std::sync::{
@@ -90,6 +90,14 @@ pub(super) struct Target {
 }
 
 impl Renderer {
+    pub fn decode_device(&self) -> Option<u64> {
+        #[cfg(feature = "amd-native")]
+        if !self.failed() {
+            return crate::wallpaper::native::decode_device(&self.adapter, &self.device);
+        }
+        None
+    }
+
     pub fn new(
         connection: &Connection,
         surface: &LayerSurface,
