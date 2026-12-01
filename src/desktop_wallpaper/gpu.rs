@@ -74,7 +74,7 @@ pub(super) struct Renderer {
     queue: wgpu::Queue,
     failed: Arc<AtomicBool>,
     wake: Ping,
-    texture: Option<wgpu::Texture>,
+    source: Option<wgpu::TextureView>,
     conversion: Converter,
     pub rgba_required: bool,
     pub uploaded: bool,
@@ -87,6 +87,7 @@ pub(super) struct Target {
     pipeline: Option<wgpu::RenderPipeline>,
     coordinates: Option<wgpu::Buffer>,
     source_size: (u32, u32),
+    bindings: Option<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 impl Renderer {
@@ -156,7 +157,7 @@ impl Renderer {
                 queue,
                 failed,
                 wake,
-                texture: None,
+                source: None,
                 conversion: Converter::default(),
                 rgba_required: false,
                 uploaded: false,
@@ -183,6 +184,7 @@ impl Renderer {
             pipeline: None,
             coordinates: None,
             source_size: (0, 0),
+            bindings: None,
         })
     }
 
@@ -237,11 +239,11 @@ impl Renderer {
             depth_or_array_layers: 1,
         };
         if self
-            .texture
+            .source
             .as_ref()
-            .is_none_or(|texture| texture.size() != size)
+            .is_none_or(|source| source.texture().size() != size)
         {
-            self.texture = Some(self.device.create_texture(&wgpu::TextureDescriptor {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("shared wallpaper frame"),
                 size,
                 mip_level_count: 1,
@@ -253,8 +255,10 @@ impl Renderer {
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
-            }));
+            });
+            self.source = Some(texture.create_view(&Default::default()));
         }
+        let texture = self.source.as_ref().unwrap().texture();
         let cpu_pixels;
         let pixels = if let Some(source) = p010 {
             match self.conversion.upload(
@@ -262,7 +266,7 @@ impl Renderer {
                 &self.device,
                 &self.queue,
                 &self.failed,
-                self.texture.as_ref().unwrap(),
+                texture,
             )? {
                 Upload::Converted => {
                     self.uploaded = true;
@@ -285,7 +289,7 @@ impl Renderer {
             pixels
         };
         self.queue.write_texture(
-            self.texture.as_ref().unwrap().as_image_copy(),
+            texture.as_image_copy(),
             pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
@@ -348,6 +352,9 @@ impl Renderer {
             .as_ref()
             .is_none_or(|config| (config.width, config.height) != size);
         if resize {
+            // Invalidation must survive a deferred upload after reconfiguration.
+            target.bindings = None;
+            target.coordinates = None;
             drop(target.acquired.take());
             let caps = target.surface.get_capabilities(&self.adapter);
             let format = [
@@ -421,9 +428,10 @@ impl Renderer {
             return Ok(None);
         }
         let output = target.acquired.take().unwrap();
-        let texture = self.texture.as_ref().expect("upload precedes draw");
+        let source = self.source.as_ref().expect("upload precedes draw");
+        let texture = source.texture();
         let source_size = (texture.width(), texture.height());
-        if resize || target.source_size != source_size {
+        if target.coordinates.is_none() || target.source_size != source_size {
             let coordinates = cover_coordinates(source_size, size);
             let bytes: Vec<u8> = coordinates
                 .iter()
@@ -437,23 +445,33 @@ impl Renderer {
                 },
             ));
             target.source_size = source_size;
+            target.bindings = None;
         }
         let pipeline = target.pipeline.as_ref().unwrap();
-        let source = texture.create_view(&Default::default());
-        let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wallpaper frame and crop"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&source),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: target.coordinates.as_ref().unwrap().as_entire_binding(),
-                },
-            ],
-        });
+        // Compare identity: an output can miss an intervening size change and
+        // retain bindings to an older texture with the same dimensions.
+        if target
+            .bindings
+            .as_ref()
+            .is_none_or(|(bound_source, _)| bound_source != source)
+        {
+            let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wallpaper frame and crop"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(source),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: target.coordinates.as_ref().unwrap().as_entire_binding(),
+                    },
+                ],
+            });
+            target.bindings = Some((source.clone(), bindings));
+        }
+        let (_, bindings) = target.bindings.as_ref().unwrap();
         let view = output.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -471,7 +489,7 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bindings, &[]);
+            pass.set_bind_group(0, bindings, &[]);
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([encoder.finish()]);
