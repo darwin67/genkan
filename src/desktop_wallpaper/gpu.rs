@@ -201,11 +201,16 @@ impl Renderer {
         if crate::wallpaper::native::device_failed() {
             return true;
         }
-        // Native wgpu delivers loss callbacks only while polling/submitting.
-        // The existing one-second resume timer also drives this when idle;
-        // Poll never waits for GPU work or adds a new periodic wakeup.
-        let _ = self.device.poll(wgpu::PollType::Poll);
         self.failed.load(Ordering::Relaxed)
+    }
+
+    pub fn poll(&self) {
+        // Queue submission already performs maintenance during playback. The
+        // resume timer drives this check even with static or hidden outputs.
+        // Never touch a device quarantined after uncertain native completion.
+        if !self.failed() {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        }
     }
 
     fn upload(

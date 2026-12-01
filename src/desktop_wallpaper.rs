@@ -829,6 +829,9 @@ pub fn run(config: Config) -> Result<(), Error> {
                         "short resume timer read",
                     ));
                 }
+                if let Some(renderer) = &runtime.gpu {
+                    renderer.poll();
+                }
                 runtime.check_clock = true;
                 Ok(PostAction::Continue)
             },
