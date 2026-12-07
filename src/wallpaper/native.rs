@@ -1,4 +1,4 @@
-//! Same-device AMD VA/Vulkan handoff with completion-owned surface lifetimes.
+//! Same-device VA/Vulkan handoff with completion-owned surface lifetimes.
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -222,10 +222,7 @@ pub fn prepare(buffer: &gst::BufferRef) -> Result<Option<Arc<Frame>>, gst::FlowE
             match unsafe { native_va_ready(buffer.as_ptr().cast_mut()) } {
                 1 => Ok(true),
                 0 if !device_failed() => Ok(false),
-                _ => {
-                    eprintln!("genkan wallpaper: VA surface did not become ready within 500 ms");
-                    Err(gst::FlowError::Error)
-                }
+                _ => Err(gst::FlowError::Error),
             }
         })
         .as_ref()
@@ -247,7 +244,7 @@ pub fn device(
     if device_failed() {
         return Err("native device failed; retaining CPU presentation until restart".into());
     }
-    if !enabled() || adapter.get_info().vendor != 0x1002 {
+    if !enabled() || !matches!(adapter.get_info().vendor, 0x1002 | 0x8086) {
         return block_on(adapter.request_device(descriptor)).map_err(|error| error.to_string());
     }
     match native_device(adapter, descriptor) {
@@ -323,9 +320,12 @@ pub fn supported(device: &wgpu::Device) -> bool {
 }
 
 /// The decoder preference must name the importer's exact DRM render device,
-/// not just a vendor (there may be several AMD GPUs).
+/// not just a vendor (there may be several GPUs from the same vendor).
 pub fn decode_device(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Option<u64> {
-    if adapter.get_info().vendor != 0x1002 || !supported(device) || device_failed() {
+    if !matches!(adapter.get_info().vendor, 0x1002 | 0x8086)
+        || !supported(device)
+        || device_failed()
+    {
         return None;
     }
     // SAFETY: read-only properties of the physical device owned by this HAL.

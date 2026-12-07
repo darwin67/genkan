@@ -1960,6 +1960,27 @@ fn build_pipeline(
     let rate_sink = rate
         .static_pad("sink")
         .ok_or_else(|| pipeline_error("the frame-rate converter has no input"))?;
+    #[cfg(feature = "amd-native")]
+    if shared.gpu_conversion && mode == DecoderMode::SameDevice {
+        let decode_faulted = Arc::clone(&faulted);
+        rate_sink.add_probe(gst::PadProbeType::BUFFER, move |_, probe| {
+            if decode_faulted.load(Ordering::Acquire) {
+                return gst::PadProbeReturn::Drop;
+            }
+            if let Some(gst::PadProbeData::Buffer(buffer)) = &probe.data {
+                // Retire every VA decode status before videorate can discard
+                // its frame. Otherwise Intel's report ring can wrap during
+                // looping and lose a selected surface's completion report.
+                // Preparation only waits for readiness; it never maps pixels
+                // or retains dropped frames. Non-VA buffers pass unchanged.
+                if native::prepare(buffer).is_err() {
+                    decode_faulted.store(true, Ordering::Release);
+                    return gst::PadProbeReturn::Drop;
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
     if mode != DecoderMode::Software {
         let weak_pipeline = pipeline.downgrade();
         let decode_faulted = Arc::clone(&faulted);
@@ -2030,6 +2051,19 @@ fn build_pipeline(
     let sample_prepared = prepared.clone();
     appsink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
+            .propose_allocation_if(
+                |_, allocation| {
+                    // Keep VA surfaces and their actual plane layout until
+                    // videorate selects a frame. Without this, the decoder
+                    // copies padded/tiled output into packed CPU memory first.
+                    allocation.add_allocation_meta::<gst_video::VideoMeta>(None);
+                    true
+                },
+                // Automatic selection is also the recovery path after a VA
+                // failure. Restore ordinary allocation rather than retrying
+                // the same retained-surface path with another decoder rank.
+                shared.gpu_conversion && mode == DecoderMode::SameDevice,
+            )
             .new_sample(move |sink| {
                 if sample_shared.failed.load(Ordering::Acquire) {
                     return Err(gst::FlowError::Flushing);
@@ -2414,12 +2448,18 @@ fn run_playback(
         if outcome == PlaybackOutcome::Stopped || stopping.load(Ordering::Acquire) {
             return;
         }
+        let PlaybackOutcome::Failed(message) = outcome else {
+            unreachable!("stopped playback returned above");
+        };
         let retry_automatic = mode == DecoderMode::SameDevice;
         if retry_automatic {
             // Do not let a preferred decoder's startup/stream failure prevent
             // another hardware decoder from working. Only this attempt had a
-            // local preference; the next uses GStreamer's original ordering.
-            diagnostic("same-device decoding stopped; retrying automatic decoder selection");
+            // local preference and native allocation; the next restores both
+            // GStreamer's original ordering and ordinary allocation.
+            diagnostic(&format!(
+                "same-device decoding stopped: {message}; retrying automatic decoder selection with ordinary allocation"
+            ));
             mode = DecoderMode::Automatic;
         }
         let had_temporal = temporal.take().is_some();
@@ -2441,9 +2481,6 @@ fn run_playback(
             mode = DecoderMode::Software;
             continue;
         }
-        let PlaybackOutcome::Failed(message) = outcome else {
-            unreachable!("stopped playback returned above");
-        };
         fail_once(shared, signal, &pipeline_error(message));
         return;
     }
@@ -4503,6 +4540,86 @@ mod tests {
         );
         assert_eq!(pack_rgba(&source[..5], 1, 1, 6), None);
         assert_eq!(pack_rgba(&source, 2, 1, 6), None);
+    }
+
+    #[test]
+    fn desktop_movie_accepts_video_metadata_and_preserves_padded_pixels() {
+        gst::init().unwrap();
+        let file = File::open(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/asset-preflight/hevc.mov"),
+        )
+        .unwrap();
+        let (signal, _) = watch::channel(0);
+        let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::P01010le, 2, 2)
+            .fps((30, 1))
+            .colorimetry(&"2:3:7:1".parse().unwrap())
+            .chroma_site(gst_video::VideoChromaSite::MPEG2)
+            .build()
+            .unwrap();
+        let caps = info.to_caps().unwrap();
+        for (gpu_conversion, mode, accepts_metadata) in [
+            (false, DecoderMode::SameDevice, false),
+            (true, DecoderMode::SameDevice, true),
+            (true, DecoderMode::Automatic, false),
+            (true, DecoderMode::Software, false),
+        ] {
+            let shared = Arc::new(Shared {
+                gpu_conversion,
+                ..Shared::default()
+            });
+            let playback =
+                build_pipeline(&file, Duration::from_secs(2), mode, None, &shared, &signal)
+                    .unwrap();
+            let sink = playback
+                .pipeline
+                .iterate_elements()
+                .into_iter()
+                .map(Result::unwrap)
+                .find_map(|element| element.downcast::<gst_app::AppSink>().ok())
+                .unwrap();
+            sink.set_state(gst::State::Paused).unwrap();
+            let mut query = gst::query::Allocation::new(Some(&caps), true);
+            sink.static_pad("sink").unwrap().query(&mut query);
+            assert_eq!(
+                query
+                    .find_allocation_meta::<gst_video::VideoMeta>()
+                    .is_some(),
+                accepts_metadata
+            );
+            assert!(query
+                .find_allocation_meta::<gst_video::VideoCropMeta>()
+                .is_none());
+            sink.set_state(gst::State::Null).unwrap();
+        }
+
+        let mut buffer = gst::Buffer::from_mut_slice(vec![0xa5; 32]);
+        {
+            let buffer = buffer.get_mut().unwrap();
+            gst_video::VideoMeta::add_full(
+                buffer,
+                gst_video::VideoFrameFlags::empty(),
+                info.format(),
+                2,
+                2,
+                &[0, 24],
+                &[8, 8],
+            )
+            .unwrap();
+            let mut bytes = buffer.map_writable().unwrap();
+            for offset in [0, 8] {
+                bytes[offset..offset + 2].copy_from_slice(&(64_u16 << 6).to_le_bytes());
+                bytes[offset + 2..offset + 4].copy_from_slice(&(940_u16 << 6).to_le_bytes());
+            }
+            for offset in [24, 26] {
+                bytes[offset..offset + 2].copy_from_slice(&(512_u16 << 6).to_le_bytes());
+            }
+        }
+        let sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
+        let frame = decoded_frame(&sample, None).unwrap();
+        assert_eq!(
+            frame.p010.unwrap().rgba().unwrap().as_ref(),
+            &[0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255]
+        );
     }
 
     #[test]

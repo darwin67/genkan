@@ -496,7 +496,7 @@ impl Converter {
                                 )
                                 .map_err(|error| error.to_string())?;
                             }
-                            eprintln!("genkan wallpaper: exact AMD native handoff enabled");
+                            eprintln!("genkan wallpaper: exact native VA/Vulkan handoff enabled");
                         }
                         self.native_checked = true;
                         if super::native::diagnostic("GENKAN_NATIVE_CHECK_EVERY_FRAME") {

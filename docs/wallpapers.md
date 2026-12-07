@@ -230,16 +230,26 @@ once for all outputs, and retains the CPU renderer when Vulkan is unavailable
 or fails. Resolution, nearest-neighbor cover sampling, colors, and playback
 rate are unchanged. Supported progressive P010 movies use GPU color conversion,
 with an exact comparison against CPU conversion before enabling the path.
-On AMD, VA decoding and Vulkan presentation on the same DRM render device can
-also keep decoded pixels on the GPU. This still uses GPU copies; it is not a
-copy-free scanout path. Other devices, layouts, and decoders retain ordinary
-uploads. When AMD-native presentation is available, desktop movies prefer a
-compatible VA decoder on that exact device. This changes only Genkan's local
+On AMD and Intel, VA decoding and Vulkan presentation on the same DRM render
+device can also keep decoded pixels on the GPU. Same-device playback accepts
+video layout metadata so the decoder need not copy tiled or padded surfaces
+into packed CPU memory before frame selection. This still uses GPU copies;
+it is not a copy-free scanout path. Other devices, layouts, and decoders retain
+ordinary uploads. When native presentation is available, desktop movies prefer
+a compatible VA decoder on that exact device. This changes only Genkan's local
 decoder ordering, not system-wide plugin ranks, and retains other decoders as
-fallbacks. A failed preferred attempt restarts with ordinary automatic selection.
+fallbacks. A failed preferred attempt restarts with ordinary automatic selection
+and allocation, without requesting video layout metadata. This recovery can use
+more CPU than native playback, but restores the ordinary allocation policy.
+VA readiness errors report their actual status; the bounded wait remains 500 ms
+and rejected surfaces are never mapped or presented. The preferred attempt checks
+every decoded VA frame before frame selection, without mapping its pixels, so
+discarded frames do not leave decode-status reports pending in Intel's ring.
 Login and lock decoding and rendering are unchanged.
 
-`GENKAN_AMD_NATIVE=0` disables the native handoff and same-device preference.
+`GENKAN_AMD_NATIVE=0` disables the native handoff and same-device preference
+on both vendors and uses ordinary allocation; the existing environment variable
+name is retained.
 If native submission completion
 becomes uncertain, Genkan stops GPU presentation until restart and retains the
 affected resources rather than reusing potentially busy decoder memory. Fresh

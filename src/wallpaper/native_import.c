@@ -46,6 +46,9 @@ int native_va_ready(GstBuffer *buffer) {
     VAStatus status = vaSyncSurface2(gst_va_display_get_va_dpy(display), surface,
                                    500 * GST_MSECOND);
     if (status == VA_STATUS_ERROR_UNIMPLEMENTED) return 0;
+    if (status != VA_STATUS_SUCCESS)
+        g_printerr("genkan wallpaper: VA surface readiness failed: %s (status %d)\n",
+                   vaErrorStr(status), status);
     return status == VA_STATUS_SUCCESS ? 1 : -1;
 }
 
