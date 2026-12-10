@@ -2530,6 +2530,7 @@ fn monitor_pipeline(
     shared: &Shared,
     stopping: &AtomicBool,
 ) -> PlaybackOutcome {
+    let mut loop_seqnum = None;
     while !stopping.load(Ordering::Acquire) {
         if shared.failed.load(Ordering::Acquire) {
             return PlaybackOutcome::Stopped;
@@ -2564,13 +2565,19 @@ fn monitor_pipeline(
                         .pipeline
                         .set_state(gst::State::Paused)
                         .map_err(|_| ())?;
-                    playback
-                        .pipeline
-                        .seek_simple(
-                            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                            gst::ClockTime::ZERO,
-                        )
-                        .map_err(|_| ())?;
+                    let seek = gst::event::Seek::new(
+                        1.0,
+                        gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                        gst::SeekType::Set,
+                        gst::ClockTime::ZERO,
+                        gst::SeekType::Set,
+                        gst::ClockTime::NONE,
+                    );
+                    let seqnum = seek.seqnum();
+                    if !playback.pipeline.send_event(seek) {
+                        return Err(());
+                    }
+                    loop_seqnum = Some(seqnum);
                     playback
                         .pipeline
                         .set_state(gst::State::Playing)
@@ -2582,6 +2589,11 @@ fn monitor_pipeline(
                 }
             }
             gst::MessageView::Eos(..) => {
+                // A flushing seek does not remove EOS already queued on the
+                // bus. Only the current segment may end the current attempt.
+                if loop_seqnum.is_some_and(|seqnum| message.seqnum() != seqnum) {
+                    continue;
+                }
                 return PlaybackOutcome::Failed("wallpaper reached its end before looping");
             }
             gst::MessageView::Error(_) => {
@@ -5220,6 +5232,100 @@ mod tests {
                     "downloader available={available}, memory={memory}, caps={caps}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn movie_loops_ignore_stale_eos_but_reject_current_eos() {
+        gst::init().unwrap();
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/asset-preflight/hevc.mov");
+        for stale in [true, false] {
+            let shared = Arc::new(Shared::default());
+            let (signal, _) = watch::channel(0);
+            let file = File::open(&path).unwrap();
+            let playback = build_pipeline(
+                &file,
+                Duration::from_secs(2),
+                DecoderMode::Software,
+                None,
+                &shared,
+                &signal,
+            )
+            .unwrap();
+            let sink = playback
+                .pipeline
+                .iterate_elements()
+                .into_iter()
+                .map(Result::unwrap)
+                .find_map(|element| element.downcast::<gst_app::AppSink>().ok())
+                .unwrap();
+            let stopping = Arc::new(AtomicBool::new(false));
+            let stop = Arc::clone(&stopping);
+            let bus = playback.bus.clone();
+            let probe_state = Mutex::new((None, None, 0, 0));
+            sink.static_pad("sink").unwrap().add_probe(
+                gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+                move |_, probe| {
+                    let mut state = lock(&probe_state);
+                    let (first, current, segments, buffers) = &mut *state;
+                    match &probe.data {
+                        Some(gst::PadProbeData::Event(event))
+                            if matches!(event.view(), gst::EventView::Segment(_)) =>
+                        {
+                            first.get_or_insert(event.seqnum());
+                            *current = Some(event.seqnum());
+                            *segments += 1;
+                            *buffers = 0;
+                        }
+                        Some(gst::PadProbeData::Buffer(_)) => {
+                            *buffers += 1;
+                            if *segments == 2 && *buffers == 3 {
+                                // Deliver EOS after opening frames have already
+                                // resumed, not just while a seek is pending.
+                                bus.post(
+                                    gst::message::Eos::builder()
+                                        .seqnum(if stale { first } else { current }.unwrap())
+                                        .build(),
+                                )
+                                .unwrap();
+                            }
+                            if *segments == 3 && *buffers == 3 {
+                                stop.store(true, Ordering::Release);
+                            }
+                        }
+                        _ => {}
+                    }
+                    gst::PadProbeReturn::Ok
+                },
+            );
+            playback.pipeline.set_state(gst::State::Playing).unwrap();
+            let outcome = monitor_pipeline(
+                &playback,
+                DecoderMode::Software,
+                Instant::now(),
+                Duration::ZERO,
+                &shared,
+                &stopping,
+            );
+            playback.pipeline.set_state(gst::State::Null).unwrap();
+            assert_eq!(
+                outcome,
+                if stale {
+                    PlaybackOutcome::Stopped
+                } else {
+                    PlaybackOutcome::Failed("wallpaper reached its end before looping")
+                }
+            );
+            assert_eq!(
+                lock(&shared.state)
+                    .last_frame
+                    .as_ref()
+                    .unwrap()
+                    .pixels
+                    .len(),
+                96 * 64 * 4
+            );
         }
     }
 
